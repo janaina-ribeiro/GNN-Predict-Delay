@@ -16,8 +16,9 @@ from sklearn.metrics import (
     precision_recall_fscore_support,
     roc_auc_score,
 )
-from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
+from .experiment_protocol import PROTOCOL_VERSION, temporal_split_indices
+from .train_lstm import DelayLSTM
 
 
 def _compute_metrics(logits: torch.Tensor, targets: torch.Tensor) -> Dict[str, float]:
@@ -76,47 +77,6 @@ def _compute_metrics(logits: torch.Tensor, targets: torch.Tensor) -> Dict[str, f
     }
 
 
-class DelayRNN(nn.Module):
-    """Simple LSTM/GRU classifier over per-link feature vectors.
-
-    Each link window is treated as a 1-step sequence of features, mirroring
-    the aggregated-window representation used in the GNN pipeline.
-    """
-
-    def __init__(
-        self,
-        in_features: int,
-        hidden_size: int,
-        num_layers: int = 1,
-        rnn_type: str = "lstm",
-        dropout: float = 0.0,
-        num_classes: int = 2,
-    ) -> None:
-        super().__init__()
-        rnn_type = rnn_type.lower()
-        if rnn_type not in {"lstm", "gru"}:
-            raise ValueError("rnn_type must be 'lstm' or 'gru'")
-
-        rnn_cls = nn.LSTM if rnn_type == "lstm" else nn.GRU
-        self.rnn = rnn_cls(
-            input_size=in_features,
-            hidden_size=hidden_size,
-            num_layers=num_layers,
-            batch_first=True,
-            dropout=dropout if num_layers > 1 else 0.0,
-        )
-        self.dropout = nn.Dropout(dropout)
-        self.fc = nn.Linear(hidden_size, num_classes)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: (batch_nodes, in_features)
-        x = x.unsqueeze(1)  # (batch_nodes, seq_len=1, in_features)
-        out, _ = self.rnn(x)
-        out = out[:, -1, :]
-        out = self.dropout(out)
-        return self.fc(out)
-
-
 def predict(args: argparse.Namespace) -> None:
     """
     Run prediction on a pre-built dataset using a trained model.
@@ -126,7 +86,7 @@ def predict(args: argparse.Namespace) -> None:
     1. Load trained model (.pt or .joblib) and extract metadata
     2. Load pre-built dataset (.joblib) with features and labels
     3. Validate feature dimensions match model expectations
-    4. Run inference on all samples in batches
+    4. Run inference only on the chronological held-out test split
     5. Compute comprehensive evaluation metrics
     6. Optionally save results to JSON file
 
@@ -150,12 +110,16 @@ def predict(args: argparse.Namespace) -> None:
         model_artifact = torch.load(args.model_path, map_location=device)
     
     metadata = model_artifact.get("metadata", {})
+    if metadata.get("protocol_version") != PROTOCOL_VERSION:
+        raise ValueError(
+            "Model uses an incompatible experiment protocol. "
+            "Train it again with the current protocol."
+        )
     
     # Extract model configuration from metadata
     n_features = metadata.get("num_features")
     hidden_size = metadata.get("hidden_size")
     num_layers = metadata.get("num_layers")
-    rnn_type = metadata.get("rnn_type", "lstm")
     dropout = metadata.get("dropout", 0.0)
     
     if n_features is None or hidden_size is None or num_layers is None:
@@ -164,11 +128,10 @@ def predict(args: argparse.Namespace) -> None:
         )
     
     # Initialize model architecture
-    model = DelayRNN(
+    model = DelayLSTM(
         in_features=n_features,
         hidden_size=hidden_size,
         num_layers=num_layers,
-        rnn_type=rnn_type,
         dropout=dropout,
         num_classes=2,
     ).to(device)
@@ -177,7 +140,7 @@ def predict(args: argparse.Namespace) -> None:
     model.load_state_dict(model_artifact["model_state_dict"])
     model.eval()
     print(f"[INFO] Model loaded successfully")
-    print(f"[INFO] Model config: {rnn_type.upper()}, hidden={hidden_size}, layers={num_layers}")
+    print(f"[INFO] Model config: LSTM, hidden={hidden_size}, layers={num_layers}")
     
     # Load dataset
     print(f"[INFO] Loading dataset from {args.dataset_joblib}")
@@ -186,9 +149,36 @@ def predict(args: argparse.Namespace) -> None:
     y_np = dataset_artifact["y"]
     links = dataset_artifact.get("links", [])
     timestamps = dataset_artifact.get("timestamps", [])
+    dataset_metadata = dataset_artifact.get("metadata", dataset_artifact)
+    if dataset_metadata.get("protocol_version") != PROTOCOL_VERSION:
+        raise ValueError(
+            "Dataset cache uses an incompatible experiment protocol. "
+            "Rebuild it with the current dataset builder."
+        )
+    train_ratio = metadata["train_ratio"]
+    val_ratio = metadata["val_ratio"]
+    if (
+        abs(dataset_metadata["train_ratio"] - train_ratio) > 1e-9
+        or abs(dataset_metadata["val_ratio"] - val_ratio) > 1e-9
+    ):
+        raise ValueError("Model and dataset use different chronological split ratios.")
+    if (
+        dataset_metadata["requested_horizon_minutes"]
+        != metadata["horizon_minutes"]
+    ):
+        raise ValueError("Model and dataset use different prediction horizons.")
+    if abs(
+        dataset_metadata["delay_threshold"] - metadata["delay_threshold"]
+    ) > 1e-9:
+        raise ValueError("Model and dataset use different delay thresholds.")
     
-    n_samples, n_links, n_features_data = X_np.shape
-    print(f"[INFO] Dataset loaded: {n_samples} samples, {n_links} links, {n_features_data} features")
+    n_samples, n_links, sequence_length, n_features_data = X_np.shape
+    print(
+        f"[INFO] Dataset loaded: {n_samples} samples, {n_links} links, "
+        f"{sequence_length} timesteps, {n_features_data} features/timestep"
+    )
+    if sequence_length != metadata["window_size"]:
+        raise ValueError("Dataset window size does not match the model.")
     
     # Validate feature dimensions
     if n_features_data != n_features:
@@ -202,7 +192,11 @@ def predict(args: argparse.Namespace) -> None:
     y_tensor = torch.from_numpy(y_np).long()
     
     # Create DataLoader
-    dataset = TensorDataset(X_tensor, y_tensor)
+    _, _, test_indices = temporal_split_indices(
+        timestamps, train_ratio, val_ratio
+    )
+    dataset = TensorDataset(X_tensor[test_indices], y_tensor[test_indices])
+    test_timestamps = [timestamps[index] for index in test_indices]
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False)
     
     import time
@@ -217,8 +211,12 @@ def predict(args: argparse.Namespace) -> None:
             y_batch = y_batch.to(device)
             # x_batch: (batch_size, n_links, n_features)
             # y_batch: (batch_size, n_links)
-            batch_size, n_links_batch, n_features_batch = x_batch.shape
-            x_flat = x_batch.view(batch_size * n_links_batch, n_features_batch)
+            batch_size, n_links_batch, sequence_length, n_features_batch = (
+                x_batch.shape
+            )
+            x_flat = x_batch.view(
+                batch_size * n_links_batch, sequence_length, n_features_batch
+            )
             y_flat = y_batch.view(batch_size * n_links_batch)
             logits = model(x_flat)
             logits_collect.append(logits.detach())
@@ -247,10 +245,10 @@ def predict(args: argparse.Namespace) -> None:
             "num_features": n_features,
             "links": links,
             "timestamp_info": {
-                "count": len(timestamps),
-                "start": timestamps[0].isoformat() if timestamps else None,
-                "end": timestamps[-1].isoformat() if timestamps else None,
-            } if timestamps else None,
+                "count": len(test_timestamps),
+                "start": str(test_timestamps[0]) if test_timestamps else None,
+                "end": str(test_timestamps[-1]) if test_timestamps else None,
+            } if test_timestamps else None,
             "metrics": metrics,
             "model_metadata": metadata,
             "prediction_time_seconds": elapsed_time,
@@ -264,7 +262,7 @@ def predict(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     """
-    Parse command-line arguments for LSTM/GRU model prediction.
+    Parse command-line arguments for LSTM model prediction.
     -----------------------------------------------------------
 
     Required arguments:
@@ -280,7 +278,7 @@ def parse_args() -> argparse.Namespace:
         Namespace with all parsed arguments
     """
     parser = argparse.ArgumentParser(
-        description="Run predictions using a trained LSTM/GRU delay classifier"
+        description="Evaluate a trained LSTM delay classifier on the test split"
     )
     
     parser.add_argument(

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
+from copy import deepcopy
 from pathlib import Path
 from typing import Dict, Tuple
 
@@ -20,6 +22,7 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset, WeightedRandomSampler
 
 from .dataset_builder_lstm import load_and_process_data
+from .experiment_protocol import PROTOCOL_VERSION, temporal_split_indices
 
 
 def set_seed(seed: int) -> None:
@@ -31,7 +34,7 @@ def set_seed(seed: int) -> None:
     Sets seeds for:
     - PyTorch (CPU and CUDA)
     - NumPy
-    - Python's random module (implicitly)
+    - Python's random module
 
     Args:
         seed: Integer seed value for reproducibility
@@ -40,6 +43,7 @@ def set_seed(seed: int) -> None:
         None
     """
 
+    random.seed(seed)
     torch.manual_seed(seed)
     np.random.seed(seed)
     if torch.cuda.is_available():
@@ -125,7 +129,7 @@ def _run_epoch(
 
     Args:
         loader: DataLoader with batched samples
-        model: Neural network model (DelayRNN)
+        model: Neural network model (DelayLSTM)
         criterion: Loss function (e.g., CrossEntropyLoss)
         optimizer: Optimizer for weight updates
         device: Device for computation (cuda/cpu)
@@ -150,8 +154,10 @@ def _run_epoch(
             x_batch = x_batch.to(device)
             y_batch = y_batch.to(device)
 
-            batch_size, n_links, n_features = x_batch.shape
-            x_flat = x_batch.view(batch_size * n_links, n_features)
+            batch_size, n_links, sequence_length, n_features = x_batch.shape
+            x_flat = x_batch.view(
+                batch_size * n_links, sequence_length, n_features
+            )
             y_flat = y_batch.view(batch_size * n_links)
 
             logits = model(x_flat)
@@ -235,12 +241,9 @@ def _compute_sample_weights(labels: torch.Tensor, alpha: float = 2.0) -> torch.T
     return sample_weights
 
 
-class DelayRNN(nn.Module):
+class DelayLSTM(nn.Module):
     """
-    Simple LSTM/GRU classifier over per-link feature vectors.
-    -----------------------------------------------
-    Each link window is treated as a 1-step sequence of features, mirroring
-    the aggregated-window representation used in the GNN pipeline.
+    LSTM classifier over per-link feature vectors.
     """
 
     def __init__(
@@ -248,17 +251,11 @@ class DelayRNN(nn.Module):
         in_features: int,
         hidden_size: int,
         num_layers: int = 1,
-        rnn_type: str = "lstm",
         dropout: float = 0.0,
         num_classes: int = 2,
     ) -> None:
         super().__init__()
-        rnn_type = rnn_type.lower()
-        if rnn_type not in {"lstm", "gru"}:
-            raise ValueError("rnn_type must be 'lstm' or 'gru'")
-
-        rnn_cls = nn.LSTM if rnn_type == "lstm" else nn.GRU
-        self.rnn = rnn_cls(
+        self.rnn = nn.LSTM(
             input_size=in_features,
             hidden_size=hidden_size,
             num_layers=num_layers,
@@ -269,7 +266,6 @@ class DelayRNN(nn.Module):
         self.fc = nn.Linear(hidden_size, num_classes)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x.unsqueeze(1)  
         out, _ = self.rnn(x)
         out = out[:, -1, :]
         out = self.dropout(out)
@@ -279,7 +275,7 @@ class DelayRNN(nn.Module):
 def train_model(args: argparse.Namespace) -> None:
     
     """
-    Train LSTM/GRU model for multi-link delay classification.
+    Train an LSTM model for multi-link delay classification.
     ---------------------------------------------------------
 
     Training pipeline:
@@ -292,7 +288,7 @@ def train_model(args: argparse.Namespace) -> None:
     7. Save best model, training history, and test metrics
 
     Model architecture:
-    - DelayRNN: LSTM or GRU with configurable layers
+    - DelayLSTM: LSTM with configurable layers
     - Per-link classification (treats each link independently)
 
     Advanced techniques:
@@ -318,9 +314,30 @@ def train_model(args: argparse.Namespace) -> None:
         y_np = dataset_artifact["y"]
         links = dataset_artifact["links"]
         stamps = dataset_artifact["timestamps"]
-        print(f"[INFO] Loaded: {X_np.shape[0]} samples, {X_np.shape[2]} features per link")
+        cache_metadata = dataset_artifact.get("metadata", dataset_artifact)
+        if cache_metadata.get("protocol_version") != PROTOCOL_VERSION:
+            raise ValueError(
+                "Dataset cache uses an incompatible experiment protocol. "
+                "Rebuild it with the current dataset builder."
+            )
+        if (
+            abs(cache_metadata["train_ratio"] - args.train_ratio) > 1e-9
+            or abs(cache_metadata["val_ratio"] - args.val_ratio) > 1e-9
+        ):
+            raise ValueError(
+                "Dataset cache split ratios do not match the requested training ratios."
+            )
+        if cache_metadata["requested_horizon_minutes"] != args.horizon_minutes:
+            raise ValueError(
+                "Dataset cache horizon does not match the requested training horizon."
+            )
+        processing_metadata = cache_metadata
+        print(
+            f"[INFO] Loaded: {X_np.shape[0]} samples, "
+            f"{X_np.shape[2]} timesteps, {X_np.shape[3]} features per timestep"
+        )
     else:
-        X_np, y_np, links, stamps = load_and_process_data(
+        X_np, y_np, links, stamps, processing_metadata = load_and_process_data(
             data_dir=args.data_dir,
             window_size=args.window_size,
             horizon_minutes=args.horizon_minutes,
@@ -329,24 +346,19 @@ def train_model(args: argparse.Namespace) -> None:
             delay_percentile=args.delay_percentile,
             column_delay=args.column_delay,
             links=args.links,
+            train_ratio=args.train_ratio,
+            val_ratio=args.val_ratio,
         )
 
-    n_samples, n_links, n_features = X_np.shape
-
-    stamps_array = np.array(stamps)
-    order = np.argsort(stamps_array)
-    n_train = int(n_samples * args.train_ratio)
-    n_val = int(n_samples * args.val_ratio)
-    n_test = n_samples - n_train - n_val
-    if n_train <= 0 or n_val <= 0 or n_test <= 0:
+    n_samples, n_links, sequence_length, n_features = X_np.shape
+    if sequence_length != args.window_size:
         raise ValueError(
-            f"Invalid split sizes with {n_samples} samples: "
-            f"train_ratio={args.train_ratio}, val_ratio={args.val_ratio}"
+            "Dataset sequence length does not match the requested window size."
         )
 
-    train_indices = order[:n_train]
-    val_indices = order[n_train : n_train + n_val]
-    test_indices = order[n_train + n_val :]
+    train_indices, val_indices, test_indices = temporal_split_indices(
+        stamps, args.train_ratio, args.val_ratio
+    )
 
     X_train_t = torch.from_numpy(X_np[train_indices]).float()
     y_train_t = torch.from_numpy(y_np[train_indices]).long()
@@ -374,11 +386,10 @@ def train_model(args: argparse.Namespace) -> None:
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size)
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size)
 
-    model = DelayRNN(
+    model = DelayLSTM(
         in_features=n_features,
         hidden_size=args.hidden_size,
         num_layers=args.num_layers,
-        rnn_type=args.rnn_type,
         dropout=args.dropout,
         num_classes=2,
     ).to(device)
@@ -439,7 +450,7 @@ def train_model(args: argparse.Namespace) -> None:
             best_epoch = epoch
             patience_counter = 0
             best_state = {
-                "model": model.state_dict(),
+                "model": deepcopy(model.state_dict()),
                 "optimizer": optimizer.state_dict(),
                 "epoch": epoch,
                 "val_metrics": val_metrics,
@@ -458,8 +469,12 @@ def train_model(args: argparse.Namespace) -> None:
             break
     if best_state is not None:
         model.load_state_dict(best_state["model"])
-    _, test_metrics = _run_epoch(test_loader, model, criterion, optimizer, device, train_mode=False)
-    print("Test metrics:", json.dumps(test_metrics, indent=2))
+    test_metrics = None
+    if getattr(args, "evaluate_test", True):
+        _, test_metrics = _run_epoch(
+            test_loader, model, criterion, optimizer, device, train_mode=False
+        )
+        print("Test metrics:", json.dumps(test_metrics, indent=2))
     artifact = {
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
@@ -468,12 +483,16 @@ def train_model(args: argparse.Namespace) -> None:
             "num_features": n_features,
             "hidden_size": args.hidden_size,
             "num_layers": args.num_layers,
-            "rnn_type": args.rnn_type,
             "dropout": args.dropout,
             "window_size": args.window_size,
             "horizon_minutes": args.horizon_minutes,
+            "effective_horizon_minutes": processing_metadata["effective_horizon_minutes"],
             "train_ratio": args.train_ratio,
             "val_ratio": args.val_ratio,
+            "delay_threshold": processing_metadata["delay_threshold"],
+            "delay_percentile": processing_metadata["delay_percentile"],
+            "training_cutoff": processing_metadata["training_cutoff"],
+            "protocol_version": PROTOCOL_VERSION,
             "timestamp_range": {
                 "start": stamps[0].isoformat(),
                 "end": stamps[-1].isoformat(),
@@ -488,6 +507,7 @@ def train_model(args: argparse.Namespace) -> None:
             "test_metrics": test_metrics,
         },
     }
+    args.model_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(artifact, args.model_path)
     print(f"Model saved to {args.model_path}")
 
@@ -509,7 +529,6 @@ def train_model(args: argparse.Namespace) -> None:
             "seed": args.seed,
             "hidden_size": args.hidden_size,
             "num_layers": args.num_layers,
-            "rnn_type": args.rnn_type,
             "dropout": args.dropout,
             "lr": args.lr,
             "weight_decay": args.weight_decay,
@@ -522,13 +541,14 @@ def train_model(args: argparse.Namespace) -> None:
             "scheduler_patience": getattr(args, "scheduler_patience", 5),
             "scheduler_t0": getattr(args, "scheduler_t0", 10),
             "patience": getattr(args, "patience", 0),
-            "delay_threshold": getattr(args, "delay_threshold", None),
+            "delay_threshold": processing_metadata["delay_threshold"],
             "delay_percentile": getattr(args, "delay_percentile", 85.0),
             "column_delay": getattr(args, "column_delay", "Atraso"),
             "model_path": str(args.model_path),
         },
         "history": training_history,
         "test_metrics": test_metrics,
+        "protocol_version": PROTOCOL_VERSION,
         "best_epoch": best_epoch,
         "best_val_f1": best_metric,
     }
@@ -541,7 +561,7 @@ def train_model(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     """
-    Parse command-line arguments for LSTM/GRU model training.
+    Parse command-line arguments for LSTM model training.
     ---------------------------------------------------------
 
     Argument groups:
@@ -560,7 +580,7 @@ def parse_args() -> argparse.Namespace:
     3. Model architecture:
        - hidden-size: Hidden units in RNN layers (default: 64)
        - num-layers: Number of RNN layers (default: 2)
-       - rnn-type: 'lstm' or 'gru' (default: 'lstm')
+       - architecture: LSTM
        - dropout: Dropout rate (default: 0.2)
 
     4. Optimization:
@@ -590,7 +610,7 @@ def parse_args() -> argparse.Namespace:
         Namespace with all parsed arguments
     """
     parser = argparse.ArgumentParser(
-        description="Train an LSTM/GRU model to classify link delay levels",
+        description="Train an LSTM model to classify link delay levels",
     )
 
     parser.add_argument("--data-dir", type=Path, default=Path("datasets_generated"))
@@ -602,7 +622,7 @@ def parse_args() -> argparse.Namespace:
         help="Optional path to a pre-built LSTM dataset (.joblib). If set, data-dir is ignored.",
     )
     parser.add_argument("--window-size", type=int, default=12)
-    parser.add_argument("--horizon-minutes", type=int, default=60)
+    parser.add_argument("--horizon-minutes", type=int, default=3)
     parser.add_argument("--limit-samples", type=int, default=None)
     parser.add_argument("--train-ratio", type=float, default=0.7)
     parser.add_argument("--val-ratio", type=float, default=0.15)
@@ -612,7 +632,6 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--hidden-size", type=int, default=64)
     parser.add_argument("--num-layers", type=int, default=2)
-    parser.add_argument("--rnn-type", type=str, default="lstm", choices=["lstm", "gru"])
     parser.add_argument("--dropout", type=float, default=0.2)
 
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -643,7 +662,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--column-delay", type=str, default="Atraso")
 
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--model-path", type=Path, default=Path("lstm_gru_delay_model.pt"))
+    parser.add_argument("--model-path", type=Path, default=Path("lstm_delay_model.pt"))
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 

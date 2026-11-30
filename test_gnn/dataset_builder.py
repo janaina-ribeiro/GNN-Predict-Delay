@@ -12,6 +12,13 @@ import torch
 from torch.utils.data import Dataset, Subset
 from torch_geometric.data import Data
 
+from .experiment_protocol import (
+    PROTOCOL_VERSION,
+    horizon_steps,
+    temporal_split_indices,
+    temporal_train_cutoff,
+)
+
 
 @dataclass(frozen=True)
 class GraphSplit:
@@ -32,31 +39,9 @@ def temporal_split(
     sequentially according to the provided ratios, mirroring the strategy
     used for the GNN experiments so it can be reused for other models.
     """
-    if not 0.0 < train_ratio < 1.0:
-        raise ValueError("train_ratio must be in (0, 1)")
-    if val_ratio < 0.0 or train_ratio + val_ratio >= 1.0:
-        raise ValueError("val_ratio must be >= 0 and train_ratio + val_ratio < 1")
-
-    n_samples = len(dataset)
-    if n_samples == 0:
-        raise ValueError("Cannot split empty dataset")
-
-    timestamps = np.array(dataset.sample_timestamps)
-    order = np.argsort(timestamps)
-
-    n_train = int(n_samples * train_ratio)
-    n_val = int(n_samples * val_ratio)
-    n_test = n_samples - n_train - n_val
-
-    if n_train == 0 or n_val == 0 or n_test <= 0:
-        raise ValueError(
-            f"Split ratios too aggressive for {n_samples} samples: "
-            f"train={train_ratio}, val={val_ratio}."
-        )
-
-    train_idx = order[:n_train]
-    val_idx = order[n_train : n_train + n_val]
-    test_idx = order[n_train + n_val :]
+    train_idx, val_idx, test_idx = temporal_split_indices(
+        dataset.sample_timestamps, train_ratio, val_ratio
+    )
 
     return GraphSplit(
         train=Subset(dataset, train_idx.tolist()),
@@ -162,47 +147,6 @@ def _compute_topology_features(
     return topo_features
 
 
-def _resample_frame(
-    df: pd.DataFrame, freq_minutes: int, delay_threshold: Optional[float] = None,
-) -> pd.DataFrame:
-    """
-    Resamples the dataframe to a uniform frequency.
-    -----------------------------------------------
-    Preserves numeric columns such as Atraso(ms) and Num_Hops after resampling.
-
-    Args:
-        df: DataFrame with columns Timestamp, Atraso(ms) and optionally Num_Hops
-        freq_minutes: Resampling frequency in minutes
-        delay_threshold: Fixed threshold for high delay(ms). If None, will be calculated by percentile later.
-    """
-    frame = df.copy()
-    frame["Timestamp"] = pd.to_datetime(frame["Timestamp"], utc=False)
-    frame = frame.sort_values("Timestamp")
-    frame = frame.set_index("Timestamp")
-    rule = f"{int(freq_minutes)}min"
-
-    numeric_cols = frame.select_dtypes(include=[np.number]).columns.tolist()
-
-    agg = frame[numeric_cols].resample(rule).mean()
-
-    agg["Atraso"] = agg["Atraso"].interpolate(
-        method="linear", limit_direction="both"
-    )
-    agg["Atraso"] = agg["Atraso"].ffill().bfill()
-
-    if "Num_Hops" in agg.columns:
-        agg["Num_Hops"] = agg["Num_Hops"].interpolate(
-            method="linear", limit_direction="both"
-        )
-        agg["Num_Hops"] = agg["Num_Hops"].ffill().bfill()
-
-    if delay_threshold is not None:
-        agg["high_delay"] = (agg["Atraso"] > delay_threshold).astype(int)
-    agg = agg.dropna(subset=["Atraso"], how="all")
-    agg = agg.reset_index()
-    return agg
-
-
 def _build_feature_vector(
     delay_window: pd.Series,
     hops_window: Optional[pd.Series] = None,
@@ -286,6 +230,7 @@ def _build_edge_index(
     topo_features: Optional[Dict[str, Dict[str, float]]] = None,
     path_similarity: Optional[Dict[Tuple[str, str], float]] = None,
     alpha: float = 0.6,
+    fallback_complete: bool = True,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """
     Builds edge indices combining delay correlation and topological similarity.
@@ -343,14 +288,14 @@ def _build_edge_index(
                 edges.append((i, j))
                 weights.append(combined_weight)
 
-    if not edges:
+    if not edges and fallback_complete:
         for i in range(len(columns)):
             for j in range(len(columns)):
                 if i == j:
                     continue
                 edges.append((i, j))
                 weights.append(0.1)
-    edge_index = torch.tensor(edges, dtype=torch.long).t().contiguous()
+    edge_index = torch.tensor(edges, dtype=torch.long).reshape(-1, 2).t().contiguous()
     edge_weight = torch.tensor(weights, dtype=torch.float32)
     return edge_index, edge_weight
 
@@ -370,6 +315,9 @@ class DelayGraphDataset(Dataset):
         delay_percentile: float = 85.0,
         topology_weight: float = 0.4,
         column_delay: str = "Atraso",
+        train_ratio: float = 0.7,
+        val_ratio: float = 0.15,
+        topology_features: Optional[Dict[str, Dict[str, float]]] = None,
     ) -> None:
         if window_size < 2:
             raise ValueError("window_size must be >= 2")
@@ -388,11 +336,6 @@ class DelayGraphDataset(Dataset):
         for link, df in list(raw_frames.items())[:2]:
             print(f"[DEBUG]   - {link}: {len(df)} rows")
 
-        self.topo_features = _compute_topology_features(raw_frames)
-        self.path_similarity = self._compute_path_similarity_matrix(raw_frames)
-        print(
-            f"[DEBUG] Computed topology features for {len(self.topo_features)} links"
-        )
         freq_minutes = (
             int(
                 round(
@@ -408,40 +351,92 @@ class DelayGraphDataset(Dataset):
         )
         print(f"[DEBUG] Detected frequency: {freq_minutes} minutes")
 
+        print("[DEBUG] Resampling data...")
+        resampled = {
+            link: _resample_frame(df, freq_minutes, None, self.column_delay)
+            for link, df in raw_frames.items()
+        }
+        total_resampled = sum(len(df) for df in resampled.values())
+        print(f"[DEBUG] Resampling complete: {total_resampled} total rows")
+        combined = self._combine(resampled)
+        offset_steps = horizon_steps(horizon_minutes, freq_minutes)
+        sample_indices = list(range(window_size, len(combined) - offset_steps))
+        target_positions = [idx + offset_steps - 1 for idx in sample_indices]
+        if limit_samples is not None:
+            if limit_samples <= 0:
+                raise ValueError("limit_samples must be positive")
+            target_positions = target_positions[:limit_samples]
+        sample_timestamps = [
+            pd.Timestamp(combined.iloc[position]["Timestamp"])
+            for position in target_positions
+        ]
+        if not sample_timestamps:
+            raise ValueError("Not enough data to create samples for the requested horizon")
+        train_cutoff = temporal_train_cutoff(
+            sample_timestamps, train_ratio, val_ratio
+        )
+        delay_cols = [f"delay_{link}" for link in self.links]
+        training_rows = combined.loc[combined["Timestamp"] <= train_cutoff]
+
         if delay_threshold is None:
-            all_delays = pd.concat(
-                [df[self.column_delay] for df in raw_frames.values()], ignore_index=True
+            training_delays = training_rows[delay_cols].stack().dropna()
+            if training_delays.empty:
+                raise ValueError("No training delay observations are available")
+            delay_threshold = float(
+                training_delays.quantile(delay_percentile / 100.0)
             )
-            delay_threshold = float(all_delays.quantile(delay_percentile / 100.0))
             print(
-                f"[DEBUG] Delay threshold (percentile {delay_percentile}%): {delay_threshold:.2f} ms"
+                f"[DEBUG] Training-only delay threshold "
+                f"(percentile {delay_percentile}%): {delay_threshold:.2f} ms"
             )
         else:
             print(f"[DEBUG] Using fixed delay threshold: {delay_threshold:.2f} ms")
 
         self.delay_threshold = delay_threshold
         self.delay_percentile = delay_percentile
-
-        print("[DEBUG] Resampling data...")
-        resampled = {
-            link: _resample_frame(df, freq_minutes, delay_threshold, self.column_delay)
-            for link, df in raw_frames.items()
+        self.train_ratio = train_ratio
+        self.val_ratio = val_ratio
+        self.training_cutoff = train_cutoff
+        self.horizon_minutes = horizon_minutes
+        self.effective_horizon_minutes = offset_steps * freq_minutes
+        training_frames = {
+            link: frame.loc[frame["Timestamp"] <= train_cutoff]
+            for link, frame in raw_frames.items()
         }
-        total_resampled = sum(len(df) for df in resampled.values())
-        print(f"[DEBUG] Resampling complete: {total_resampled} total rows")
-        combined = self._combine(resampled)
-        offset_steps = max(int(round(horizon_minutes / freq_minutes)), 1)
+        self.topo_features = (
+            topology_features
+            if topology_features is not None
+            else _compute_topology_features(training_frames)
+        )
+        self.path_similarity = self._compute_path_similarity_matrix(training_frames)
+        combined = pd.concat(
+            [
+                combined,
+                pd.DataFrame(
+                    {
+                        f"target_{link}": (
+                            combined[f"delay_{link}"] > delay_threshold
+                        ).astype(int)
+                        for link in self.links
+                    },
+                    index=combined.index,
+                ),
+            ],
+            axis=1,
+        )
         print(
-            f"[DEBUG] offset_steps = {offset_steps} (horizon={horizon_minutes}min / freq={freq_minutes}min)"
+            f"[DEBUG] offset_steps = {offset_steps} "
+            f"(requested horizon={horizon_minutes}min, "
+            f"effective horizon={self.effective_horizon_minutes}min, "
+            f"frequency={freq_minutes}min)"
         )
         node_features, node_labels, timestamps = self._create_samples(
             combined, window_size, offset_steps, limit_samples
         )
         self.features = torch.from_numpy(node_features)
         self.labels = torch.from_numpy(node_labels).long()
-        delay_cols = [f"delay_{link}" for link in self.links]
         edge_index, edge_weight = _build_edge_index(
-            combined[delay_cols],
+            training_rows[delay_cols],
             min_corr,
             self.topo_features,
             self.path_similarity,
@@ -463,6 +458,7 @@ class DelayGraphDataset(Dataset):
             "labels": self.labels.cpu().numpy(),
             "edge_index": self.edge_index.cpu().numpy(),
             "edge_weight": self.edge_weight.cpu().numpy(),
+            "topology_features": self.topo_features,
             "sample_timestamps": [ts.isoformat() for ts in self.sample_timestamps],
             "links": list(self.links),
             "delay_threshold": float(self.delay_threshold),
@@ -472,6 +468,12 @@ class DelayGraphDataset(Dataset):
             "freq_minutes": int(self._freq_minutes),
             "window_size": int(self._window_size),
             "offset_steps": int(self._offset_steps),
+            "protocol_version": PROTOCOL_VERSION,
+            "train_ratio": float(self.train_ratio),
+            "val_ratio": float(self.val_ratio),
+            "training_cutoff": self.training_cutoff.isoformat(),
+            "horizon_minutes": int(self.horizon_minutes),
+            "effective_horizon_minutes": float(self.effective_horizon_minutes),
         }
 
     @classmethod
@@ -489,6 +491,7 @@ class DelayGraphDataset(Dataset):
         obj.labels = torch.from_numpy(payload["labels"]).long()  
         obj.edge_index = torch.from_numpy(payload["edge_index"]).long()  
         obj.edge_weight = torch.from_numpy(payload["edge_weight"]).float()  
+        obj.topo_features = payload.get("topology_features", {})
 
         obj.sample_timestamps = [
             pd.Timestamp(ts) for ts in payload["sample_timestamps"]  
@@ -504,6 +507,11 @@ class DelayGraphDataset(Dataset):
         obj._freq_minutes = int(payload.get("freq_minutes", 5))  
         obj._window_size = int(payload.get("window_size", 3))  
         obj._offset_steps = int(payload.get("offset_steps", 1))  
+        obj.train_ratio = float(payload["train_ratio"])
+        obj.val_ratio = float(payload["val_ratio"])
+        obj.training_cutoff = pd.Timestamp(payload["training_cutoff"])
+        obj.horizon_minutes = int(payload["horizon_minutes"])
+        obj.effective_horizon_minutes = float(payload["effective_horizon_minutes"])
 
         obj._combined_frame = None
         return obj
@@ -518,6 +526,11 @@ class DelayGraphDataset(Dataset):
         payload = joblib.load(Path(input_path))
         if not isinstance(payload, dict):
             raise ValueError("Invalid joblib payload: expected a dict")
+        if payload.get("protocol_version") != PROTOCOL_VERSION:
+            raise ValueError(
+                "Dataset cache uses an incompatible experiment protocol. "
+                "Rebuild it with the current dataset builder."
+            )
         return cls._from_serializable(payload)
 
     def _discover_links(self, links: Optional[Sequence[str]]) -> List[str]:
@@ -642,31 +655,10 @@ class DelayGraphDataset(Dataset):
             merged = pd.concat([merged, hops_merged], axis=1)
 
         merged = merged.sort_index()
-        merged = merged.ffill().bfill()
-        merged = merged.interpolate(method="time", limit_direction="both")
-
-        target_data = {}
-        for link in self.links:
-            delay_col = f"delay_{link}"
-            target_data[f"target_{link}"] = (
-                merged[delay_col] > self.delay_threshold
-            ).astype(int)
-
-        target_df = pd.DataFrame(target_data, index=merged.index)
-        merged = pd.concat([merged, target_df], axis=1)
-
-        merged = merged.fillna(0)
+        merged = merged.ffill()
+        delay_cols = [f"delay_{link}" for link in self.links]
+        merged = merged.dropna(subset=delay_cols)
         merged = merged.reset_index()
-
-        total_targets = sum(
-            (merged[f"target_{link}"] == 1).sum() for link in self.links
-        )
-        total_samples = len(merged) * len(self.links)
-        print(f"[DEBUG] Combined frame has {len(merged)} rows after processing")
-        print(
-            f"[DEBUG] Class distribution: {total_targets} high delay ({100 * total_targets / total_samples:.1f}%) vs {total_samples - total_targets} normal ({100 * (total_samples - total_targets) / total_samples:.1f}%)"
-        )
-
         return merged
 
     def _create_samples(
@@ -853,16 +845,10 @@ def _resample_frame(
     agg = frame[numeric_cols].resample(rule).mean()
 
     if column_delay in agg.columns:
-        agg[column_delay] = agg[column_delay].interpolate(
-            method="linear", limit_direction="both"
-        )
-        agg[column_delay] = agg[column_delay].ffill().bfill()
+        agg[column_delay] = agg[column_delay].ffill()
 
     if "Num_Hops" in agg.columns:
-        agg["Num_Hops"] = agg["Num_Hops"].interpolate(
-            method="linear", limit_direction="both"
-        )
-        agg["Num_Hops"] = agg["Num_Hops"].ffill().bfill()
+        agg["Num_Hops"] = agg["Num_Hops"].ffill()
 
     if delay_threshold is not None and column_delay in agg.columns:
         agg["high_delay"] = (agg[column_delay] > delay_threshold).astype(int)
@@ -878,7 +864,7 @@ def parse_args() -> "argparse.Namespace":
     parser.add_argument("--data-dir", type=Path, default=Path("datasets_generated"))
     parser.add_argument("--links", nargs="*", default=None)
     parser.add_argument("--window-size", type=int, default=12)
-    parser.add_argument("--horizon-minutes", type=int, default=60)
+    parser.add_argument("--horizon-minutes", type=int, default=3)
     parser.add_argument("--min-corr", type=float, default=0.3)
     parser.add_argument("--limit-samples", type=int, default=None)
     parser.add_argument("--delay-threshold", type=float, default=None)
@@ -909,7 +895,7 @@ if __name__ == "__main__":
     args = parse_args()
 
     if args.generate_all_horizons:
-        horizons = [1, 3, 5, 10, 30]
+        horizons = [3, 10, 30]
         args.output_dir.mkdir(parents=True, exist_ok=True)
         
         print("=" * 60)

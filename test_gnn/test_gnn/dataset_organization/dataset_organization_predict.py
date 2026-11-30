@@ -1,16 +1,9 @@
+import argparse
 import csv
 import re
 from pathlib import Path
 
 import pandas as pd
-
-BASE_DIR = Path(r"C:\Users\janaina\OneDrive\Documentos\GNN-Model-Predict")
-DELAY_DIR = BASE_DIR / "datasets_atraso_2024"
-TRACE_DIR = BASE_DIR / "datasets_traceroute_2024"
-OUTPUT_DIR = BASE_DIR / "datasets_generated_prediction"
-
-OUTPUT_DIR.mkdir(exist_ok=True)
-
 
 def extract_pair_from_filename(filename):
     match = re.search(r"data ([a-z]{2}-[a-z]{2}) ", filename)
@@ -46,7 +39,7 @@ def load_csv_manual(file_path):
     return pd.DataFrame(rows)
 
 
-def process_pair(pair_name, delay_file, trace_file):
+def process_pair(pair_name, delay_file, trace_file, output_dir):
     print(f"Processing pair: {pair_name}")
 
     try:
@@ -170,7 +163,9 @@ def process_pair(pair_name, delay_file, trace_file):
 
         merged = pd.merge_asof(
             df_links_sorted,
-            df_delay_sorted[["Data", "Atraso(ms)"]],
+            df_delay_sorted[["Data", "Atraso(ms)"]].rename(
+                columns={"Atraso(ms)": "Atraso"}
+            ),
             left_on="Timestamp",
             right_on="Data",
             direction="nearest",
@@ -179,7 +174,7 @@ def process_pair(pair_name, delay_file, trace_file):
 
         # Removed 'high_delay' column as requested
 
-        output_file = OUTPUT_DIR / f"dataset_{pair_name}_links_hops.csv"
+        output_file = output_dir / f"dataset_{pair_name}_links_hops.csv"
         merged.to_csv(output_file, index=False)
 
         print(f"   File generated: {output_file}")
@@ -199,48 +194,49 @@ def process_pair(pair_name, delay_file, trace_file):
         return False
 
 
-print("Starting processing of all pairs...")
-print(f"Input folder (delay): {DELAY_DIR}")
-print(f"Input folder (traceroute): {TRACE_DIR}")
-print(f"Output folder: {OUTPUT_DIR}")
-print("-" * 60)
-
-delay_files = list(DELAY_DIR.glob("atraso esmond data *.csv"))
-total_files = len(delay_files)
-processed = 0
-errors = 0
-
-for delay_file in delay_files:
-    pair_name = extract_pair_from_filename(delay_file.name)
-
-    if not pair_name:
-        print(f"Could not extract pair from file: {delay_file.name}")
-        errors += 1
-        continue
-
-    trace_candidates = sorted(
-        TRACE_DIR.glob(f"traceroute esmond data {pair_name} *.csv")
+def main():
+    parser = argparse.ArgumentParser(description="Prepare aligned delay/traceroute prediction CSVs.")
+    parser.add_argument("--delay-dir", type=Path, required=True)
+    parser.add_argument("--trace-dir", type=Path, required=True)
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path("datasets_generated_prediction")
     )
+    args = parser.parse_args()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    if not trace_candidates:
-        print(
-            f"No traceroute file found for {pair_name} in {TRACE_DIR}"
+    print(f"Input folder (delay): {args.delay_dir}")
+    print(f"Input folder (traceroute): {args.trace_dir}")
+    print(f"Output folder: {args.output_dir}")
+    delay_files = list(args.delay_dir.glob("atraso esmond data *.csv"))
+    processed = 0
+    errors = 0
+
+    for delay_file in delay_files:
+        pair_name = extract_pair_from_filename(delay_file.name)
+        if not pair_name:
+            print(f"Could not extract pair from file: {delay_file.name}")
+            errors += 1
+            continue
+
+        trace_candidates = sorted(
+            args.trace_dir.glob(f"traceroute esmond data {pair_name} *.csv")
         )
-        errors += 1
-        continue
+        if not trace_candidates:
+            print(f"No traceroute file found for {pair_name} in {args.trace_dir}")
+            errors += 1
+            continue
 
-    trace_file = trace_candidates[-1]
+        trace_file = trace_candidates[-1]
+        if process_pair(pair_name, delay_file, trace_file, args.output_dir):
+            processed += 1
+        else:
+            errors += 1
 
-    print(f"Using traceroute file: {trace_file.name}")
+    print(f"Total files found: {len(delay_files)}")
+    print(f"Pairs processed successfully: {processed}")
+    print(f"Errors: {errors}")
+    print(f"Datasets generated in: {args.output_dir}")
 
-    if process_pair(pair_name, delay_file, trace_file):
-        processed += 1
-    else:
-        errors += 1
 
-print("-" * 60)
-print("Processing completed!")
-print(f"Total files found: {total_files}")
-print(f"Pairs processed successfully: {processed}")
-print(f"Errors: {errors}")
-print(f"Datasets generated in: {OUTPUT_DIR}")
+if __name__ == "__main__":
+    main()

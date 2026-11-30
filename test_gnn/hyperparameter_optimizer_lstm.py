@@ -12,12 +12,12 @@ import torch
 from optuna.pruners import MedianPruner
 from optuna.samplers import TPESampler
 from optuna.trial import Trial
-from train_lstm_gru import train_model as train_single_model
+from .train_lstm import train_model as train_single_model
 
 
 class HyperparameterOptimizerLSTM:
     """
-    Hyperparameter optimizer using Optuna for the DelayRNN (LSTM/GRU) model.
+    Hyperparameter optimizer using Optuna for the LSTM model.
     -------------------------------------------------------------------------
     Supports single-objective and multi-objective optimization.
 
@@ -25,10 +25,7 @@ class HyperparameterOptimizerLSTM:
     - val_f1_macro: Macro F1-score (recommended for imbalance)
     - val_balanced_accuracy: Balanced accuracy
     - val_brier_score: Brier score (minimize)
-    - test_f1_macro: Macro F1-score on test
-    - test_precision: Precision on test
-    - test_recall: Recall on test
-    - test_auc: ROC AUC score
+    The held-out test split is not used to rank trials.
     """
 
     def __init__(
@@ -50,15 +47,22 @@ class HyperparameterOptimizerLSTM:
 
         if study_name is None:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            study_name = f"lstm_gru_optimization_{timestamp}"
+            study_name = f"lstm_optimization_{timestamp}"
 
         self.study_name = study_name
 
         sampler = TPESampler(seed=sampler_seed, n_startup_trials=10)
         pruner = MedianPruner(n_startup_trials=5, n_warmup_steps=pruner_patience)
+        database_path = self.base_args.model_path.parent / f"{study_name}.sqlite3"
+        database_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.study = optuna.create_study(
-            study_name=study_name, direction=direction, sampler=sampler, pruner=pruner
+            study_name=study_name,
+            direction=direction,
+            sampler=sampler,
+            pruner=pruner,
+            storage=f"sqlite:///{database_path.as_posix()}",
+            load_if_exists=True,
         )
 
         self.logger = self._setup_logging()
@@ -105,14 +109,13 @@ class HyperparameterOptimizerLSTM:
 
     def suggest_hyperparameters(self, trial: Trial) -> Dict[str, Any]:
         """
-        Suggest hyperparameters for LSTM/GRU model optimization.
+        Suggest hyperparameters for LSTM model optimization.
         ---------------------------------------------------------
 
         Hyperparameter search space:
         - window_size: [4, 6, 8, 10, 12] (if not using pre-built dataset)
         - hidden_size: [32, 64, 128, 256]
         - num_layers: [1, 2, 3]
-        - rnn_type: ['lstm', 'gru']
         - dropout: [0.1, 0.5] (step 0.1)
         - lr: [1e-4, 1e-2] (log scale)
         - weight_decay: [1e-6, 1e-3] (log scale)
@@ -141,8 +144,6 @@ class HyperparameterOptimizerLSTM:
         # Architecture parameters (different from GNN)
         hidden_size = trial.suggest_categorical("hidden_size", [32, 64, 128, 256])
         num_layers = trial.suggest_int("num_layers", 1, 3)
-        rnn_type = trial.suggest_categorical("rnn_type", ["lstm", "gru"])
-
         # Regularization
         dropout = trial.suggest_float("dropout", 0.1, 0.5, step=0.1)
 
@@ -173,7 +174,6 @@ class HyperparameterOptimizerLSTM:
             "window_size": window_size,
             "hidden_size": hidden_size,
             "num_layers": num_layers,
-            "rnn_type": rnn_type,
             "dropout": dropout,
             "lr": lr,
             "weight_decay": weight_decay,
@@ -203,12 +203,6 @@ class HyperparameterOptimizerLSTM:
         Supported metrics:
         - val_f1_macro: Validation F1-macro (default)
         - val_balanced_accuracy: Validation balanced accuracy
-        - test_f1_macro: Test F1-macro
-        - test_balanced_accuracy: Test balanced accuracy
-        - test_precision: Test precision
-        - test_recall: Test recall
-        - test_auc: Test ROC AUC
-        - test_brier_score: Test Brier score (negated for minimization)
 
         Args:
             trial: Optuna trial object
@@ -233,12 +227,12 @@ class HyperparameterOptimizerLSTM:
         trial_args.epochs = min(20, original_epochs)
 
         trial_args.patience = 10
+        trial_args.evaluate_test = False
 
+        train_logger = logging.getLogger("lstm_training")
+        original_level = train_logger.level
+        train_logger.setLevel(logging.WARNING)
         try:
-            train_logger = logging.getLogger("lstm_gru_training")
-            original_level = train_logger.level
-            train_logger.setLevel(logging.WARNING)
-
             self.logger.info(
                 f"Trial {trial.number}: Testing parameters {suggested_params}"
             )
@@ -262,46 +256,23 @@ class HyperparameterOptimizerLSTM:
                         if history
                         else 0.0
                     )
-            elif self.metric == "test_f1_macro":
-                objective_value = metadata["test_metrics"]["f1_macro"]
-            elif self.metric == "test_balanced_accuracy":
-                objective_value = metadata["test_metrics"].get("balanced_accuracy", 0.0)
-            elif self.metric == "test_precision":
-                objective_value = metadata["test_metrics"]["precision"]
-            elif self.metric == "test_recall":
-                objective_value = metadata["test_metrics"]["recall"]
-            elif self.metric == "test_auc":
-                objective_value = metadata["test_metrics"].get("auc", 0.0)
-            elif self.metric == "test_brier_score":
-                objective_value = -metadata["test_metrics"].get("brier_score", 1.0)
             else:
                 objective_value = metadata["best_val_f1"]
 
-            test_metrics = metadata["test_metrics"]
             self.logger.info(
                 f"Trial {trial.number} finished: {self.metric}={objective_value:.4f} | "
-                f"Test F1={test_metrics['f1_macro']:.4f} | "
-                f"Test BalAcc={test_metrics.get('balanced_accuracy', 0):.4f} | "
-                f"Test Precision={test_metrics.get('precision', 0):.4f} | "
-                f"Test Recall={test_metrics.get('recall', 0):.4f} | "
-                f"Test AUC={test_metrics.get('auc', 0):.4f} | "
                 f"Epoch={metadata.get('best_epoch', 0)}"
             )
-
-            train_logger.setLevel(original_level)
-
-            trial_model_path.unlink(missing_ok=True)
 
             return objective_value
 
         except Exception as e:
             self.logger.error(f"Trial {trial.number} failed: {str(e)}")
-
+            raise
+        finally:
             train_logger.setLevel(original_level)
-
             trial_model_path.unlink(missing_ok=True)
-
-            return -1.0 if self.direction == "maximize" else 1000.0
+            trial_model_path.with_suffix(".joblib").unlink(missing_ok=True)
 
     def optimize(self) -> Tuple[Dict[str, Any], float]:
         """
@@ -318,7 +289,7 @@ class HyperparameterOptimizerLSTM:
             Tuple of (best_parameters_dict, best_objective_value)
         """
         self.logger.info("=" * 60)
-        self.logger.info(f"STARTING LSTM/GRU OPTIMIZATION: {self.study_name}")
+        self.logger.info(f"STARTING LSTM OPTIMIZATION: {self.study_name}")
         self.logger.info("=" * 60)
         self.logger.info(f"Number of trials: {self.n_trials}")
         self.logger.info(
@@ -423,7 +394,7 @@ class HyperparameterOptimizerLSTM:
         4. Train and save final model
 
         Args:
-            save_path: Optional custom path (default: optimized_models/best_lstm_gru_model_<timestamp>.pt)
+            save_path: Optional custom path (default: optimized_models/best_lstm_model_<timestamp>.pt)
 
         Returns:
             Path to saved best model
@@ -432,7 +403,7 @@ class HyperparameterOptimizerLSTM:
             save_dir = self.base_args.model_path.parent / "optimized_models"
             save_dir.mkdir(parents=True, exist_ok=True)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            save_path = save_dir / f"best_lstm_gru_model_{timestamp}.pt"
+            save_path = save_dir / f"best_lstm_model_{timestamp}.pt"
 
         best_args = argparse.Namespace(**vars(self.base_args))
 
@@ -442,9 +413,10 @@ class HyperparameterOptimizerLSTM:
         best_args.model_path = save_path
 
         best_args.patience = 10
+        best_args.evaluate_test = True
 
         self.logger.info("=" * 60)
-        self.logger.info("TRAINING FINAL LSTM/GRU MODEL WITH BEST PARAMETERS")
+        self.logger.info("TRAINING FINAL LSTM MODEL WITH BEST PARAMETERS")
         self.logger.info("=" * 60)
         self.logger.info(f"Saving at: {save_path}")
 
@@ -456,7 +428,7 @@ class HyperparameterOptimizerLSTM:
 
 def parse_optimization_args() -> argparse.Namespace:
     """
-    Parse command-line arguments for LSTM/GRU hyperparameter optimization.
+    Parse command-line arguments for LSTM hyperparameter optimization.
     ----------------------------------------------------------------------
 
     Arguments:
@@ -465,7 +437,7 @@ def parse_optimization_args() -> argparse.Namespace:
     - Training splits: train_ratio, val_ratio
     - Delay threshold: delay_threshold, delay_percentile, column_delay
     - Optimization: n_trials, timeout, metric, pruner_patience
-    - Model defaults: hidden_size, num_layers, rnn_type, dropout
+    - Model defaults: hidden_size, num_layers, dropout
     - Training defaults: epochs, lr, weight_decay, batch_size
     - Output: model_path, device, seed
 
@@ -473,13 +445,13 @@ def parse_optimization_args() -> argparse.Namespace:
         Namespace with all parsed arguments
     """
     parser = argparse.ArgumentParser(
-        description="Hyperparameter optimization for LSTM/GRU", parents=[], add_help=True
+        description="Hyperparameter optimization for LSTM", parents=[], add_help=True
     )
 
     parser.add_argument("--data-dir", type=Path, default=Path("datasets_generated"))
     parser.add_argument("--links", nargs="*", default=None)
     parser.add_argument("--window-size", type=int, default=6)
-    parser.add_argument("--horizon-minutes", type=int, default=30)
+    parser.add_argument("--horizon-minutes", type=int, default=3)
     parser.add_argument(
         "--limit-samples",
         type=int,
@@ -531,12 +503,6 @@ def parse_optimization_args() -> argparse.Namespace:
         choices=[
             "val_f1_macro",
             "val_balanced_accuracy",
-            "test_f1_macro",
-            "test_balanced_accuracy",
-            "test_precision",
-            "test_recall",
-            "test_auc",
-            "test_brier_score",
         ],
         help="Metric to optimize",
     )
@@ -579,7 +545,6 @@ def main():
         seed=args.seed,
         hidden_size=64,
         num_layers=2,
-        rnn_type="lstm",
         dropout=0.2,
         lr=1e-3,
         weight_decay=1e-4,

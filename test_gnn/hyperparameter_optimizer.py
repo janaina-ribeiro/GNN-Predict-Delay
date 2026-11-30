@@ -12,7 +12,7 @@ import torch
 from optuna.pruners import MedianPruner
 from optuna.samplers import TPESampler
 from optuna.trial import Trial
-from train_gnn import train_model as train_single_model
+from .train_gnn import train_model as train_single_model
 
 
 class HyperparameterOptimizer:
@@ -24,10 +24,7 @@ class HyperparameterOptimizer:
     Available metrics:
     - val_f1_macro: Macro F1-score (recommended for imbalance)
     - val_balanced_accuracy: Balanced accuracy
-    - val_brier_score: Brier score (minimize)
-    - test_f1_macro: Macro F1-score on test
-    - test_precision: Precision on test
-    - test_recall: Recall on test
+    The held-out test split is not used to rank trials.
     """
 
     def __init__(
@@ -40,12 +37,16 @@ class HyperparameterOptimizer:
         metric: str = "val_f1_macro",
         pruner_patience: int = 5,
         sampler_seed: int = 42,
+        search_profile: str = "standard",
     ):
+        if search_profile not in {"standard", "near-reference"}:
+            raise ValueError(f"Unknown search profile: {search_profile}")
         self.base_args = base_args
         self.n_trials = n_trials
         self.timeout = timeout
         self.direction = direction
         self.metric = metric
+        self.search_profile = search_profile
 
         if study_name is None:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -55,10 +56,33 @@ class HyperparameterOptimizer:
 
         sampler = TPESampler(seed=sampler_seed, n_startup_trials=10)
         pruner = MedianPruner(n_startup_trials=5, n_warmup_steps=pruner_patience)
+        database_path = self.base_args.model_path.parent / f"{study_name}.sqlite3"
+        database_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.study = optuna.create_study(
-            study_name=study_name, direction=direction, sampler=sampler, pruner=pruner
+            study_name=study_name,
+            direction=direction,
+            sampler=sampler,
+            pruner=pruner,
+            storage=f"sqlite:///{database_path.as_posix()}",
+            load_if_exists=True,
         )
+        if self.search_profile == "near-reference" and not self.study.trials:
+            reference = {
+                "hidden_channels": 256,
+                "num_layers": 4,
+                "dropout": 0.2,
+                "lr": 0.001951,
+                "weight_decay": 0.0001,
+                "batch_size": 32,
+                "label_smoothing": 0.05,
+                "sample_weight_alpha": 1.5,
+                "max_grad_norm": 0.5,
+                "scheduler": "none",
+            }
+            if getattr(self.base_args, "dataset_joblib", None) is None:
+                reference["window_size"] = 6
+            self.study.enqueue_trial(reference)
 
         self.logger = self._setup_logging()
 
@@ -99,35 +123,28 @@ class HyperparameterOptimizer:
         else:
             window_size = self.base_args.window_size
 
-        hidden_channels = trial.suggest_categorical(
-            "hidden_channels", [32, 64, 128, 256]
-        )
-
-        num_layers = trial.suggest_int("num_layers", 2, 4)
-
-        conv_type = trial.suggest_categorical(
-            "conv_type", ["sage", "tgcn", "gat"]
-        )
-
-        dropout = trial.suggest_float("dropout", 0.1, 0.5, step=0.1)
-
-        gat_heads = 2
-        if conv_type == "gat":
-            gat_heads = trial.suggest_categorical("gat_heads", [2, 4, 6, 8])
-
-        lr = trial.suggest_float("lr", 1e-4, 1e-2, log=True)
-        weight_decay = trial.suggest_float("weight_decay", 1e-6, 1e-3, log=True)
-        batch_size = trial.suggest_categorical("batch_size", [8, 16, 32, 64])
-
-        label_smoothing = trial.suggest_float("label_smoothing", 0.0, 0.2, step=0.05)
-
-        sample_weight_alpha = trial.suggest_float("sample_weight_alpha", 1.0, 5.0, step=0.5)
-
-        max_grad_norm = trial.suggest_categorical("max_grad_norm", [0.5, 1.0, 2.0, 5.0])
-
-        scheduler = trial.suggest_categorical(
-            "scheduler", ["none", "plateau", "cosine"]
-        )
+        if self.search_profile == "near-reference":
+            hidden_channels = trial.suggest_categorical("hidden_channels", [128, 256])
+            num_layers = trial.suggest_int("num_layers", 3, 4)
+            dropout = trial.suggest_float("dropout", 0.1, 0.3, step=0.1)
+            lr = trial.suggest_float("lr", 1e-3, 3e-3, log=True)
+            weight_decay = trial.suggest_float("weight_decay", 1e-6, 1e-3, log=True)
+            batch_size = trial.suggest_categorical("batch_size", [16, 32])
+            label_smoothing = trial.suggest_float("label_smoothing", 0.0, 0.1, step=0.05)
+            sample_weight_alpha = trial.suggest_float("sample_weight_alpha", 1.0, 2.0, step=0.5)
+            max_grad_norm = trial.suggest_categorical("max_grad_norm", [0.5, 1.0])
+            scheduler = trial.suggest_categorical("scheduler", ["none"])
+        else:
+            hidden_channels = trial.suggest_categorical("hidden_channels", [32, 64, 128, 256])
+            num_layers = trial.suggest_int("num_layers", 2, 4)
+            dropout = trial.suggest_float("dropout", 0.1, 0.5, step=0.1)
+            lr = trial.suggest_float("lr", 1e-4, 1e-2, log=True)
+            weight_decay = trial.suggest_float("weight_decay", 1e-6, 1e-3, log=True)
+            batch_size = trial.suggest_categorical("batch_size", [8, 16, 32, 64])
+            label_smoothing = trial.suggest_float("label_smoothing", 0.0, 0.2, step=0.05)
+            sample_weight_alpha = trial.suggest_float("sample_weight_alpha", 1.0, 5.0, step=0.5)
+            max_grad_norm = trial.suggest_categorical("max_grad_norm", [0.5, 1.0, 2.0, 5.0])
+            scheduler = trial.suggest_categorical("scheduler", ["none", "plateau", "cosine"])
 
         scheduler_factor = 0.5
         scheduler_patience = 5
@@ -144,9 +161,7 @@ class HyperparameterOptimizer:
         params = {
             "hidden_channels": hidden_channels,
             "num_layers": num_layers,
-            "conv_type": conv_type,
             "dropout": dropout,
-            "gat_heads": gat_heads,
             "lr": lr,
             "weight_decay": weight_decay,
             "batch_size": batch_size,
@@ -182,12 +197,12 @@ class HyperparameterOptimizer:
         trial_args.epochs = min(20, original_epochs)
 
         trial_args.patience = 10
+        trial_args.evaluate_test = False
 
+        train_logger = logging.getLogger("gnn_training")
+        original_level = train_logger.level
+        train_logger.setLevel(logging.WARNING)
         try:
-            train_logger = logging.getLogger("gnn_training")
-            original_level = train_logger.level
-            train_logger.setLevel(logging.WARNING)
-
             self.logger.info(
                 f"Trial {trial.number}: Testing parameters {suggested_params}"
             )
@@ -213,43 +228,23 @@ class HyperparameterOptimizer:
                         if history
                         else 0.0
                     )
-            elif self.metric == "test_f1_macro":
-                objective_value = metadata["test_metrics"]["f1_macro"]
-            elif self.metric == "test_balanced_accuracy":
-                objective_value = metadata["test_metrics"].get("balanced_accuracy", 0.0)
-            elif self.metric == "test_precision":
-                objective_value = metadata["test_metrics"]["precision"]
-            elif self.metric == "test_recall":
-                objective_value = metadata["test_metrics"]["recall"]
-            elif self.metric == "test_brier_score":
-                objective_value = -metadata["test_metrics"].get("brier_score", 1.0)
             else:
                 objective_value = metadata["best_val_f1"]
 
-            test_metrics = metadata["test_metrics"]
             self.logger.info(
                 f"Trial {trial.number} finished: {self.metric}={objective_value:.4f} | "
-                f"Test F1={test_metrics['f1_macro']:.4f} | "
-                f"Test BalAcc={test_metrics.get('balanced_accuracy', 0):.4f} | "
-                f"Test Precision={test_metrics.get('precision', 0):.4f} | "
-                f"Test Recall={test_metrics.get('recall', 0):.4f} | "
                 f"Epoch={metadata['best_epoch']}"
             )
-
-            train_logger.setLevel(original_level)
-
-            trial_model_path.unlink(missing_ok=True)
 
             return objective_value
 
         except Exception as e:
             self.logger.error(f"Trial {trial.number} failed: {str(e)}")
-
+            raise
+        finally:
             train_logger.setLevel(original_level)
-
             trial_model_path.unlink(missing_ok=True)
-
-            return -1.0 if self.direction == "maximize" else 1000.0
+            trial_model_path.with_suffix(".joblib").unlink(missing_ok=True)
 
     def optimize(self) -> Tuple[Dict[str, Any], float]:
         self.logger.info("=" * 60)
@@ -345,6 +340,7 @@ class HyperparameterOptimizer:
         best_args.model_path = save_path
 
         best_args.patience = 10
+        best_args.evaluate_test = True
 
         self.logger.info("=" * 60)
         self.logger.info("TRAINING FINAL MODEL WITH BEST PARAMETERS")
@@ -367,6 +363,8 @@ def parse_optimization_args() -> argparse.Namespace:
     parser.add_argument("--window-size", type=int, default=6)
     parser.add_argument("--horizon-minutes", type=int, default=30)
     parser.add_argument("--min-corr", type=float, default=0.3)
+    parser.add_argument("--delay-threshold", type=float, default=None)
+    parser.add_argument("--delay-percentile", type=float, default=85.0)
     parser.add_argument(
         "--limit-samples",
         type=int,
@@ -404,11 +402,6 @@ def parse_optimization_args() -> argparse.Namespace:
         choices=[
             "val_f1_macro",
             "val_balanced_accuracy",
-            "test_f1_macro",
-            "test_balanced_accuracy",
-            "test_precision",
-            "test_recall",
-            "test_brier_score",
         ],
         help="Metric to optimize",
     )
@@ -441,6 +434,8 @@ def main():
         window_size=args.window_size,
         horizon_minutes=args.horizon_minutes,
         min_corr=args.min_corr,
+        delay_threshold=args.delay_threshold,
+        delay_percentile=args.delay_percentile,
         limit_samples=args.limit_samples,
         train_ratio=args.train_ratio,
         val_ratio=args.val_ratio,
@@ -449,9 +444,7 @@ def main():
         seed=args.seed,
         hidden_channels=64,
         num_layers=2,
-        conv_type="gat",
         dropout=0.2,
-        gat_heads=4,
         lr=1e-3,
         weight_decay=1e-4,
         batch_size=16,

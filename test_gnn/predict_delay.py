@@ -21,7 +21,16 @@ def load_artifact(path: Path, device: torch.device):
 
 def build_dataset(artifact: dict, args: argparse.Namespace) -> DelayGraphDataset:
     meta = artifact["metadata"]
-    links = args.links if args.links else meta["links"]
+    if meta.get("ablation_variant") is not None:
+        raise ValueError(
+            "Ablation checkpoints require the matching ablation dataset; "
+            "predict_delay does not apply the ablation."
+        )
+    links = meta["links"]
+    if args.links is not None and args.links != links:
+        raise ValueError(
+            "Prediction links must match the model's training link order."
+        )
     dataset = DelayGraphDataset(
         data_dir=args.data_dir,
         links=links,
@@ -29,7 +38,12 @@ def build_dataset(artifact: dict, args: argparse.Namespace) -> DelayGraphDataset
         horizon_minutes=meta["horizon_minutes"],
         min_corr=meta["min_corr"],
         limit_samples=None,
-        column_delay="Atraso",
+        delay_threshold=meta["delay_threshold"],
+        delay_percentile=meta["delay_percentile"],
+        column_delay=meta["column_delay"],
+        train_ratio=meta["train_ratio"],
+        val_ratio=meta["val_ratio"],
+        topology_features=meta["topology_features"],
     )
     return dataset
 
@@ -41,9 +55,7 @@ def build_model(artifact: dict, device: torch.device) -> DelayGNN:
         hidden_channels=meta["hidden_channels"],
         num_layers=meta["num_layers"],
         num_classes=2,
-        conv_type=meta["conv_type"],
         dropout=meta["dropout"],
-        gat_heads=meta["gat_heads"],
     )
     model.load_state_dict(artifact["model_state_dict"])
     model.to(device)
@@ -63,6 +75,11 @@ def predict(args: argparse.Namespace) -> None:
     device = torch.device(args.device)
     artifact = load_artifact(args.model_path, device)
     dataset = build_dataset(artifact, args)
+    graph_state = artifact.get("graph_state")
+    if graph_state is None:
+        raise RuntimeError("Model artifact is missing the training graph")
+    dataset.edge_index = graph_state["edge_index"].long()
+    dataset.edge_weight = graph_state["edge_weight"].float()
     model = build_model(artifact, device)
     if args.last_n <= 0 or args.last_n > len(dataset):
         indices = list(range(len(dataset)))
@@ -75,9 +92,7 @@ def predict(args: argparse.Namespace) -> None:
     with torch.no_grad():
         for batch_idx, data in enumerate(loader):
             timestamp = _resolve_timestamp(data.timestamp)
-            edge_weight = getattr(data, "edge_weight", None)
-            edge_weight = edge_weight.to(device) if edge_weight is not None else None
-            logits = model(data.x.to(device), data.edge_index.to(device), edge_weight)
+            logits = model(data.x.to(device), data.edge_index.to(device))
             probs = torch.softmax(logits, dim=-1).cpu()
             preds = probs.argmax(dim=-1)
             targets = data.y.cpu()

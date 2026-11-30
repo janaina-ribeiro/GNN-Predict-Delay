@@ -6,6 +6,7 @@ from datetime import datetime
 
 import joblib
 from .dataset_builder_lstm import load_and_process_data
+from .experiment_protocol import PROTOCOL_VERSION
 
 
 def build_and_save_dataset(
@@ -18,10 +19,12 @@ def build_and_save_dataset(
     delay_threshold: float = None,
     delay_percentile: float = 85.0,
     column_delay: str = "Atraso",
+    train_ratio: float = 0.7,
+    val_ratio: float = 0.15,
 ) -> None:
     
     """
-    Build and cache LSTM/GRU dataset to avoid repeated preprocessing.
+    Build and cache LSTM dataset to avoid repeated preprocessing.
     ----------------------------------------------------------------
 
     This function pre-processes the dataset and saves it to a joblib file,
@@ -29,7 +32,7 @@ def build_and_save_dataset(
     reducing startup time.
 
     Saved artifact contains:
-    - X: Feature array (n_samples, n_links, n_features)
+    - X: Feature array (n_samples, n_links, window_size, n_features_per_step)
     - y: Label array (n_samples, n_links)
     - links: List of link identifiers
     - timestamps: List of sample timestamps
@@ -50,7 +53,7 @@ def build_and_save_dataset(
         None (saves dataset to output_path)
     """
     
-    print("BUILDING LSTM/GRU DATASET CACHE")
+    print("BUILDING LSTM DATASET CACHE")
     print(f"Data directory: {data_dir}")
     print(f"Window size: {window_size}")
     print(f"Horizon: {horizon_minutes} minutes")
@@ -62,7 +65,7 @@ def build_and_save_dataset(
     
     start_time = datetime.now()
     
-    X_np, y_np, links_list, timestamps = load_and_process_data(
+    X_np, y_np, links_list, timestamps, processing_metadata = load_and_process_data(
         data_dir=data_dir,
         window_size=window_size,
         horizon_minutes=horizon_minutes,
@@ -71,6 +74,8 @@ def build_and_save_dataset(
         delay_percentile=delay_percentile,
         column_delay=column_delay,
         links=links,
+        train_ratio=train_ratio,
+        val_ratio=val_ratio,
     )
     
     dataset_artifact = {
@@ -78,24 +83,23 @@ def build_and_save_dataset(
         "y": y_np,
         "links": links_list,
         "timestamps": timestamps,
-        "window_size": window_size,
-        "horizon_minutes": horizon_minutes,
-        "delay_threshold": delay_threshold,
-        "delay_percentile": delay_percentile,
-        "column_delay": column_delay,
+        **processing_metadata,
+        "protocol_version": PROTOCOL_VERSION,
     }
     
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(dataset_artifact, output_path)
     
     elapsed = (datetime.now() - start_time).total_seconds()
     
-    print("LSTM/GRU DATASET CACHE BUILT SUCCESSFULLY!")
+    print("LSTM DATASET CACHE BUILT SUCCESSFULLY!")
     print(f"Output file: {output_path}")
     print(f"File size: {output_path.stat().st_size / (1024**2):.2f} MB")
     print(f"Time elapsed: {elapsed:.1f} seconds")
     print(f"Number of samples: {X_np.shape[0]}")
     print(f"Number of links: {X_np.shape[1]}")
-    print(f"Features per link: {X_np.shape[2]}")
+    print(f"Timesteps per link: {X_np.shape[2]}")
+    print(f"Features per timestep: {X_np.shape[3]}")
     print("\nUsage with optimization:")
     print(f"  python -m test_gnn.run_optimization_lstm --dataset-joblib {output_path}")
 
@@ -103,7 +107,7 @@ def build_and_save_dataset(
 def main():
 
     """
-    Main entry point for building and caching LSTM/GRU datasets.
+    Main entry point for building and caching LSTM datasets.
     ------------------------------------------------------------
 
     Parses command-line arguments and builds a pre-processed dataset
@@ -126,7 +130,7 @@ def main():
     """
     
     parser = argparse.ArgumentParser(
-        description="Pre-build dataset for LSTM/GRU model optimization"
+        description="Pre-build dataset for LSTM model optimization"
     )
     
     parser.add_argument(
@@ -137,10 +141,10 @@ def main():
     )
     
     parser.add_argument(
-        "--output",
+        "--output-dir",
         type=Path,
-        default=Path("dataset_lstm_cache.joblib"),
-        help="Output path for cached dataset (default: dataset_lstm_cache.joblib)"
+        default=Path("results_artifacts/datasets/lstm"),
+        help="Directory for horizon-specific cached datasets",
     )
     
     parser.add_argument(
@@ -151,10 +155,11 @@ def main():
     )
     
     parser.add_argument(
-        "--horizon-minutes",
+        "--horizons",
         type=int,
-        default=30,
-        help="Prediction horizon in minutes (default: 30)"
+        nargs="+",
+        default=[3, 10, 30],
+        help="Prediction horizons in minutes (default: 3 10 30)",
     )
     
     parser.add_argument(
@@ -191,22 +196,30 @@ def main():
         default=None,
         help="Limit number of samples (default: None, use all data)"
     )
+    parser.add_argument("--train-ratio", type=float, default=0.7)
+    parser.add_argument("--val-ratio", type=float, default=0.15)
     
     args = parser.parse_args()
     
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    
-    build_and_save_dataset(
-        data_dir=args.data_dir,
-        output_path=args.output,
-        window_size=args.window_size,
-        horizon_minutes=args.horizon_minutes,
-        delay_threshold=args.delay_threshold,
-        delay_percentile=args.delay_percentile,
-        column_delay=args.column_delay,
-        links=args.links,
-        limit_samples=args.limit_samples,
-    )
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    for horizon in args.horizons:
+        output_path = args.output_dir / (
+            f"lstm_dataset_w{args.window_size}_h{horizon}min.joblib"
+        )
+        build_and_save_dataset(
+            data_dir=args.data_dir,
+            output_path=output_path,
+            window_size=args.window_size,
+            horizon_minutes=horizon,
+            delay_threshold=args.delay_threshold,
+            delay_percentile=args.delay_percentile,
+            column_delay=args.column_delay,
+            links=args.links,
+            limit_samples=args.limit_samples,
+            train_ratio=args.train_ratio,
+            val_ratio=args.val_ratio,
+        )
 
 
 if __name__ == "__main__":

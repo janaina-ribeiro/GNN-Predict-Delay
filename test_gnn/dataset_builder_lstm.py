@@ -5,6 +5,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import logging
 from datetime import datetime
 import joblib
+from .experiment_protocol import (
+    PROTOCOL_VERSION,
+    horizon_steps,
+    temporal_train_cutoff,
+)
 
 SCRIPT_DIR = Path(__file__).parent
 LOG_DIR = SCRIPT_DIR / "logs"
@@ -141,11 +146,9 @@ def resample_frame(df: pd.DataFrame, freq_minutes: int, delay_threshold: Optiona
     numeric_cols = frame.select_dtypes(include=[np.number]).columns.tolist()
     agg = frame[numeric_cols].resample(rule).mean()
     if column_delay in agg.columns:
-        agg[column_delay] = agg[column_delay].interpolate(method="linear", limit_direction="both")
-        agg[column_delay] = agg[column_delay].ffill().bfill()
+        agg[column_delay] = agg[column_delay].ffill()
     if "Num_Hops" in agg.columns:
-        agg["Num_Hops"] = agg["Num_Hops"].interpolate(method="linear", limit_direction="both")
-        agg["Num_Hops"] = agg["Num_Hops"].ffill().bfill()
+        agg["Num_Hops"] = agg["Num_Hops"].ffill()
     if delay_threshold is not None and column_delay in agg.columns:
         agg["high_delay"] = (agg[column_delay] > delay_threshold).astype(int)
     agg = agg.dropna(subset=[column_delay], how="all")
@@ -209,6 +212,19 @@ def build_feature_vector(delay_window: pd.Series, hops_window: Optional[pd.Serie
         feat = delay_features
     return feat.astype(np.float32)
 
+def build_sequence_features(
+    delay_window: pd.Series,
+    hops_window: Optional[pd.Series] = None,
+    fallback_hops: float = 0.0,
+) -> np.ndarray:
+    delay_values = delay_window.to_numpy(dtype=np.float32)
+    if hops_window is None:
+        hop_values = np.full(len(delay_values), fallback_hops, dtype=np.float32)
+    else:
+        hop_values = hops_window.to_numpy(dtype=np.float32)
+        hop_values = np.where(np.isfinite(hop_values), hop_values, fallback_hops)
+    return np.stack([delay_values, hop_values], axis=-1)
+
 def load_and_process_data(
     data_dir: Path | str,
     window_size: int = 3,
@@ -218,10 +234,12 @@ def load_and_process_data(
     delay_percentile: float = 85.0,
     column_delay: str = "Atraso",
     links: Optional[Sequence[str]] = None,
-) -> Tuple[np.ndarray, np.ndarray, List[str], List[pd.Timestamp]]:
+    train_ratio: float = 0.7,
+    val_ratio: float = 0.15,
+) -> Tuple[np.ndarray, np.ndarray, List[str], List[pd.Timestamp], Dict[str, object]]:
     
     """
-    Load and process multi-link delay data into windowed samples for LSTM/GRU.
+    Load and process multi-link delay data into sequences for LSTM.
     --------------------------------------------------------------------------
 
     Processing pipeline:
@@ -234,7 +252,7 @@ def load_and_process_data(
     7. Generate binary labels based on future delay threshold
 
     Output format:
-    - X: (n_samples, n_links, n_features) - feature tensor
+    - X: (n_samples, n_links, window_size, n_features_per_step)
     - y: (n_samples, n_links) - binary labels (0: normal, 1: high delay)
     - links: List of link identifiers
     - timestamps: List of target timestamps for each sample
@@ -284,16 +302,12 @@ def load_and_process_data(
         df = df[[col for col in required_cols if col in df.columns]]
         df = df.dropna(subset=["Timestamp", column_delay])
         frames[link] = df
-    topo_features = {link: extract_path_features(df) for link, df in frames.items()}
     freq_minutes = int(round(np.median([infer_step_minutes(f["Timestamp"]) for f in frames.values()]))) or 5
     logger.info(f"Detected frequency: {freq_minutes} minutes")
-    if delay_threshold is None:
-        all_delays = pd.concat([df[column_delay] for df in frames.values()], ignore_index=True)
-        delay_threshold = float(all_delays.quantile(delay_percentile / 100.0))
-        logger.info(f"Delay threshold (percentile {delay_percentile}%): {delay_threshold:.2f} ms")
-    else:
-        logger.info(f"Using fixed delay threshold: {delay_threshold:.2f} ms")
-    resampled = {link: resample_frame(df, freq_minutes, delay_threshold, column_delay) for link, df in frames.items()}
+    resampled = {
+        link: resample_frame(df, freq_minutes, None, column_delay)
+        for link, df in frames.items()
+    }
     delay_frames = []
     hops_frames = []
     for link, frame in resampled.items():
@@ -310,18 +324,55 @@ def load_and_process_data(
     if hops_frames:
         hops_merged = pd.concat(hops_frames, axis=1, join="outer")
         merged = pd.concat([merged, hops_merged], axis=1)
-    merged = merged.sort_index()
-    merged = merged.ffill().bfill()
-    merged = merged.interpolate(method="time", limit_direction="both")
+    merged = merged.sort_index().ffill()
+    delay_cols = [f"delay_{link}" for link in links]
+    merged = merged.dropna(subset=delay_cols)
+
+    offset_steps = horizon_steps(horizon_minutes, freq_minutes)
+    sample_indices = list(range(window_size, len(merged) - offset_steps))
+    target_positions = [idx + offset_steps - 1 for idx in sample_indices]
+    if limit_samples is not None:
+        if limit_samples <= 0:
+            raise ValueError("limit_samples must be positive")
+        target_positions = target_positions[:limit_samples]
+    sample_timestamps = [
+        pd.Timestamp(merged.index[position]) for position in target_positions
+    ]
+    if not sample_timestamps:
+        raise ValueError("Not enough data to create samples for the requested horizon")
+    train_cutoff = temporal_train_cutoff(sample_timestamps, train_ratio, val_ratio)
+
+    if delay_threshold is None:
+        training_delays = (
+            merged.loc[merged.index <= train_cutoff, delay_cols].stack().dropna()
+        )
+        if training_delays.empty:
+            raise ValueError("No training delay observations are available")
+        delay_threshold = float(training_delays.quantile(delay_percentile / 100.0))
+        logger.info(
+            "Training-only delay threshold (percentile %.1f%%): %.2f ms",
+            delay_percentile,
+            delay_threshold,
+        )
+    else:
+        logger.info("Using fixed delay threshold: %.2f ms", delay_threshold)
+
+    training_frames = {
+        link: frame.loc[frame["Timestamp"] <= train_cutoff]
+        for link, frame in frames.items()
+    }
+    topo_features = {
+        link: extract_path_features(frame)
+        for link, frame in training_frames.items()
+    }
+
     target_data = {}
     for link in links:
         delay_col = f"delay_{link}"
         target_data[f"target_{link}"] = (merged[delay_col] > delay_threshold).astype(int)
     target_df = pd.DataFrame(target_data, index=merged.index)
     merged = pd.concat([merged, target_df], axis=1)
-    merged = merged.fillna(0)
     merged = merged.reset_index()
-    delay_cols = [f"delay_{link}" for link in links]
     hops_cols = [f"hops_{link}" for link in links]
     target_cols = [f"target_{link}" for link in links]
     available_hops_cols = {col: col in merged.columns for col in hops_cols}
@@ -329,11 +380,10 @@ def load_and_process_data(
     labels = []
     stamps = []
     total_rows = len(merged)
-    min_required = window_size + int(round(horizon_minutes / freq_minutes)) + 1
-    for idx in range(window_size, total_rows - int(round(horizon_minutes / freq_minutes))):
+    for idx in range(window_size, total_rows - offset_steps):
         window_start = idx - window_size
         window_end = idx
-        target_pos = idx + int(round(horizon_minutes / freq_minutes)) - 1
+        target_pos = idx + offset_steps - 1
         if target_pos >= total_rows:
             break
         window_data = merged.iloc[window_start:window_end]
@@ -345,9 +395,13 @@ def load_and_process_data(
             hops_window = None
             if available_hops_cols.get(hops_col, False):
                 hops_window = pd.Series(window_data[hops_col].values)
-            global_topo = topo_features.get(links[link_idx])
-            feat_vector = build_feature_vector(delay_window, hops_window, global_topo)
-            node_feat_list.append(feat_vector)
+            global_topo = topo_features.get(links[link_idx], {})
+            sequence = build_sequence_features(
+                delay_window,
+                hops_window,
+                fallback_hops=float(global_topo.get("avg_hops", 0.0)),
+            )
+            node_feat_list.append(sequence)
         node_feat = np.stack(node_feat_list)
         node_label = target_row[target_cols].to_numpy(dtype=np.int64)
         features.append(node_feat)
@@ -357,43 +411,56 @@ def load_and_process_data(
             break
     feature_array = np.stack(features)
     label_array = np.stack(labels)
-    return feature_array, label_array, links, stamps
+    processing_metadata = {
+        "protocol_version": PROTOCOL_VERSION,
+        "delay_threshold": float(delay_threshold),
+        "delay_percentile": float(delay_percentile),
+        "training_cutoff": train_cutoff.isoformat(),
+        "train_ratio": float(train_ratio),
+        "val_ratio": float(val_ratio),
+        "requested_horizon_minutes": int(horizon_minutes),
+        "effective_horizon_minutes": float(offset_steps * freq_minutes),
+        "frequency_minutes": int(freq_minutes),
+        "window_size": int(window_size),
+        "column_delay": column_delay,
+    }
+    return feature_array, label_array, links, stamps, processing_metadata
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(
-        description="Process network delay datasets into windowed samples for LSTM/GRU training.",
+        description="Process network delay datasets into windowed samples for LSTM training.",
         epilog="""
-IMPORTANT: For fair comparison with GNN models, ensure you use the same parameters:
+IMPORTANT: For fair comparison with GraphSAGE, use the same:
   - column_delay: Use 'Atraso' (same as GNN's dataset_builder.py)
   - delay_percentile: Use 85.0 (same as GNN default)
-  - window_size: Use 6 (same as GNN's train_params_best.py)
+  - window_size and chronological train/validation ratios
   
 Example for generating all horizons:
-  python dataset_builder_lstm.py --data_dir datasets_generated --generate_all_horizons --column_delay Atraso
+  python -m test_gnn.dataset_builder_lstm --data_dir datasets_generated --horizons 3 10 30
         """
     )
     parser.add_argument("--data_dir", type=str, required=True, help="Directory containing dataset_*_links_hops.csv files")
     parser.add_argument("--window_size", type=int, default=6, help="Sliding window size (default: 6, same as GNN)")
-    parser.add_argument("--horizon_minutes", type=int, default=15, help="Prediction horizon in minutes")
+    parser.add_argument("--horizons", type=int, nargs="+", default=[3, 10, 30], help="Prediction horizons in minutes")
     parser.add_argument("--limit_samples", type=int, default=None, help="Limit number of samples")
     parser.add_argument("--delay_threshold", type=float, default=None, help="Fixed delay threshold (ms)")
     parser.add_argument("--delay_percentile", type=float, default=85.0, help="Percentile for delay threshold (default: 85.0, same as GNN)")
     parser.add_argument("--column_delay", type=str, default="Atraso", help="Name of delay column (default: 'Atraso', same as GNN)")
     parser.add_argument("--output_dir", type=str, default=None, help="Output directory for samples (if not set, uses data_dir)")
-    parser.add_argument("--generate_all_horizons", action="store_true", help="Generate datasets for all horizons (1, 3, 5, 10, 30 min)")
+    parser.add_argument("--train_ratio", type=float, default=0.7)
+    parser.add_argument("--val_ratio", type=float, default=0.15)
     args = parser.parse_args()
     
-    horizons = [1, 3, 5, 10, 30] if args.generate_all_horizons else [args.horizon_minutes]
     output_dir = Path(args.output_dir) if args.output_dir else Path(args.data_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    for horizon in horizons:
+    for horizon in args.horizons:
         logger.info(f"\n{'='*60}")
         logger.info(f"Generating dataset for horizon {horizon} minutes")
         logger.info(f"{'='*60}")
         
-        X, y, links, stamps = load_and_process_data(
+        X, y, links, stamps, processing_metadata = load_and_process_data(
             args.data_dir,
             window_size=args.window_size,
             horizon_minutes=horizon,
@@ -401,6 +468,9 @@ Example for generating all horizons:
             delay_threshold=args.delay_threshold,
             delay_percentile=args.delay_percentile,
             column_delay=args.column_delay,
+            links=args.links,
+            train_ratio=args.train_ratio,
+            val_ratio=args.val_ratio,
         )
         
         joblib_path = output_dir / f"lstm_dataset_w{args.window_size}_h{horizon}min.joblib"
@@ -409,12 +479,10 @@ Example for generating all horizons:
             "y": y,
             "links": links,
             "timestamps": stamps,
+            **processing_metadata,
             "metadata": {
-                "window_size": args.window_size,
-                "horizon_minutes": horizon,
-                "delay_percentile": args.delay_percentile,
-                "column_delay": args.column_delay,
-                "num_features": X.shape[2],
+                **processing_metadata,
+                "num_features": X.shape[3],
                 "num_links": X.shape[1],
                 "num_samples": X.shape[0],
             }

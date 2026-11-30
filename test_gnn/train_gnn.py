@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from copy import deepcopy
 from pathlib import Path
 from typing import Dict, Tuple
 
@@ -15,6 +16,7 @@ from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader
 
 from .dataset_builder import DelayGraphDataset, temporal_split
+from .experiment_protocol import PROTOCOL_VERSION
 from .gnn_model import DelayGNN
 
 
@@ -75,7 +77,7 @@ def _run_epoch(
     with torch.set_grad_enabled(train_mode):
         for batch in loader:
             batch = _to_device(batch, device)
-            logits = model(batch.x, batch.edge_index, getattr(batch, "edge_weight", None))
+            logits = model(batch.x, batch.edge_index)
             loss = criterion(logits, batch.y)
             if train_mode:
                 optimizer.zero_grad()
@@ -128,11 +130,13 @@ def _compute_sample_weights(dataset: DelayGraphDataset, split_indices, alpha: fl
     return sample_weights
 
 
-def train_model(args: argparse.Namespace) -> None:
+def train_model(args: argparse.Namespace, dataset=None) -> dict:
     device = torch.device(args.device)
     set_seed(args.seed)
 
-    if getattr(args, "dataset_joblib", None) is not None and args.dataset_joblib is not None:
+    if dataset is not None:
+        print("[INFO] Using supplied dataset")
+    elif getattr(args, "dataset_joblib", None) is not None and args.dataset_joblib is not None:
         dataset = DelayGraphDataset.load_joblib(args.dataset_joblib)
         print(f"[INFO] Loaded pre-built dataset from {args.dataset_joblib}")
     else:
@@ -143,6 +147,22 @@ def train_model(args: argparse.Namespace) -> None:
             horizon_minutes=args.horizon_minutes,
             min_corr=args.min_corr,
             limit_samples=args.limit_samples,
+            delay_threshold=args.delay_threshold,
+            delay_percentile=args.delay_percentile,
+            train_ratio=args.train_ratio,
+            val_ratio=args.val_ratio,
+        )
+    if (
+        abs(dataset.train_ratio - args.train_ratio) > 1e-9
+        or abs(dataset.val_ratio - args.val_ratio) > 1e-9
+    ):
+        raise ValueError(
+            "Dataset cache split ratios do not match the requested training ratios. "
+            "Rebuild the cache with the current protocol."
+        )
+    if dataset.horizon_minutes != args.horizon_minutes:
+        raise ValueError(
+            "Dataset cache horizon does not match the requested training horizon."
         )
     split = temporal_split(dataset, train_ratio=args.train_ratio, val_ratio=args.val_ratio)
     train_indices = np.array(split.train.indices)  # type: ignore[attr-defined]
@@ -167,9 +187,7 @@ def train_model(args: argparse.Namespace) -> None:
         hidden_channels=args.hidden_channels,
         num_layers=args.num_layers,
         num_classes=2,
-        conv_type=args.conv_type,
         dropout=args.dropout,
-        gat_heads=args.gat_heads,
     ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     
@@ -228,7 +246,7 @@ def train_model(args: argparse.Namespace) -> None:
             best_epoch = epoch
             patience_counter = 0
             best_state = {
-                "model": model.state_dict(),
+                "model": deepcopy(model.state_dict()),
                 "optimizer": optimizer.state_dict(),
                 "epoch": epoch,
                 "val_metrics": val_metrics,
@@ -247,24 +265,39 @@ def train_model(args: argparse.Namespace) -> None:
             break
     if best_state is not None:
         model.load_state_dict(best_state["model"])
-    _, test_metrics = _run_epoch(test_loader, model, criterion, optimizer, device, train_mode=False)
-    print("Test metrics:", json.dumps(test_metrics, indent=2))
+    test_metrics = None
+    if getattr(args, "evaluate_test", True):
+        _, test_metrics = _run_epoch(
+            test_loader, model, criterion, optimizer, device, train_mode=False
+        )
+        print("Test metrics:", json.dumps(test_metrics, indent=2))
     artifact = {
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
+        "graph_state": {
+            "edge_index": dataset.edge_index.cpu(),
+            "edge_weight": dataset.edge_weight.cpu(),
+        },
         "metadata": {
             "links": dataset.link_order,
             "num_node_features": dataset.num_node_features,
             "hidden_channels": args.hidden_channels,
             "num_layers": args.num_layers,
-            "conv_type": args.conv_type,
-            "gat_heads": args.gat_heads,
+            "conv_type": "sage",
             "dropout": args.dropout,
             "window_size": args.window_size,
             "horizon_minutes": args.horizon_minutes,
+            "effective_horizon_minutes": dataset.effective_horizon_minutes,
             "train_ratio": args.train_ratio,
             "val_ratio": args.val_ratio,
+            "delay_threshold": dataset.delay_threshold,
+            "delay_percentile": dataset.delay_percentile,
+            "training_cutoff": dataset.training_cutoff.isoformat(),
+            "column_delay": dataset.column_delay,
+            "topology_features": dataset.topo_features,
+            "protocol_version": PROTOCOL_VERSION,
             "min_corr": args.min_corr,
+            "ablation_variant": getattr(args, "ablation_variant", None),
             "timestamp_range": {
                 "start": dataset.sample_timestamps[0].isoformat(),
                 "end": dataset.sample_timestamps[-1].isoformat(),
@@ -279,12 +312,14 @@ def train_model(args: argparse.Namespace) -> None:
             "test_metrics": test_metrics,
         },
     }
+    args.model_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(artifact, args.model_path)
     print(f"Model saved to {args.model_path}")
 
     joblib_path = args.model_path.with_suffix(".joblib")
     joblib.dump(artifact, joblib_path)
     print(f"Joblib model saved to {joblib_path}")
+    return artifact
 
 
 def parse_args() -> argparse.Namespace:
@@ -292,8 +327,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-dir", type=Path, default=Path("datasets_generated"))
     parser.add_argument("--links", nargs="*", default=["ac-am", "ac-ap", "ac-ba", "ac-ce"])
     parser.add_argument("--window-size", type=int, default=12)
-    parser.add_argument("--horizon-minutes", type=int, default=60)
+    parser.add_argument("--horizon-minutes", type=int, default=3)
     parser.add_argument("--min-corr", type=float, default=0.3)
+    parser.add_argument("--delay-threshold", type=float, default=None)
+    parser.add_argument("--delay-percentile", type=float, default=85.0)
     parser.add_argument("--limit-samples", type=int, default=None)
     parser.add_argument(
         "--dataset-joblib",
@@ -307,8 +344,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--hidden-channels", type=int, default=64)
     parser.add_argument("--num-layers", type=int, default=2)
-    parser.add_argument("--conv-type", type=str, default="gat")
-    parser.add_argument("--gat-heads", type=int, default=4)
     parser.add_argument("--dropout", type=float, default=0.2)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
